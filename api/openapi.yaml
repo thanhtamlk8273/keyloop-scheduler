@@ -1,0 +1,375 @@
+openapi: 3.0.3
+info:
+  title: Unified Service Scheduler API
+  version: 1.0.0
+  description: |
+    Books service appointments at a dealership, guaranteeing that a qualified technician and a
+    capable service bay are both free for the entire job (plus a rest buffer).
+
+    Key rules (see DECISIONS.md):
+    - All times are ISO 8601 **with an offset**. Responses give UTC plus dealership-local time (D5).
+    - Bookable hours are per-dealership local segments; a job must fit inside one segment (D3).
+    - Double-booking is impossible: Postgres exclusion constraints enforce it (D1).
+    - `POST /appointments` requires an `Idempotency-Key` header; retries with the same key return
+      the original booking (D7, D13).
+    - Suggested and available times are hints, not holds (D6, D19).
+servers:
+  - url: http://localhost:8080
+tags:
+  - name: Booking
+  - name: Availability
+  - name: Reference data
+  - name: Operations
+
+paths:
+  /api/v1/appointments:
+    post:
+      tags: [Booking]
+      summary: Book an appointment
+      description: |
+        Validates the request, picks the least-specialised free qualified technician and capable bay
+        (windowed rarity, D11) and books them atomically, retrying internally if another request wins
+        a race.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/RequestID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BookingRequest' }
+            example:
+              customerId: cc000000-0000-0000-0000-000000000001
+              vehicleId: ca000000-0000-0000-0000-000000000001
+              dealershipId: d0000000-0000-0000-0000-000000000002
+              serviceTypeId: 5e000000-0000-0000-0000-000000000001
+              start: '2030-01-07T10:00:00Z'
+      responses:
+        '201':
+          description: Booked.
+          headers:
+            Location: { schema: { type: string }, description: URL of the new appointment }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Appointment' }
+        '200':
+          description: Idempotent replay. A request with this key already succeeded; the original booking is returned.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Appointment' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: |
+            `NO_AVAILABILITY`: no qualified technician and capable bay are free; `details.suggestions` lists up to 3
+            later start times (hints, not holds).
+            `VEHICLE_ALREADY_BOOKED`: the vehicle has an overlapping appointment.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example:
+                error: NO_AVAILABILITY
+                message: no qualified technician and capable bay are free for that time
+                details:
+                  timezone: Europe/London
+                  suggestions:
+                    - { utc: '2030-01-07T10:55:00Z', local: '2030-01-07T10:55:00Z' }
+        '422':
+          description: |
+            Business rule violated: `OUTSIDE_BOOKABLE_HOURS`, `LEAD_TIME_VIOLATION`, `BEYOND_HORIZON`,
+            `VEHICLE_NOT_OWNED`, `SERVICE_NOT_OFFERED`, `IDEMPOTENCY_KEY_REUSED`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/appointments/{id}:
+    get:
+      tags: [Booking]
+      summary: Get an appointment
+      parameters: [ { $ref: '#/components/parameters/Id' } ]
+      responses:
+        '200':
+          description: The appointment.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Appointment' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/appointments/{id}/cancel:
+    post:
+      tags: [Booking]
+      summary: Cancel an appointment
+      description: |
+        Frees the slot immediately. Records who cancelled it (D15). Cancelling an already cancelled
+        appointment returns it unchanged (safe to retry).
+      parameters: [ { $ref: '#/components/parameters/Id' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [cancelledBy]
+              additionalProperties: false
+              properties:
+                cancelledBy: { type: string, enum: [CUSTOMER, DEALERSHIP] }
+                reason: { type: string, nullable: true }
+            example: { cancelledBy: CUSTOMER, reason: Customer will be travelling }
+      responses:
+        '200':
+          description: The cancelled appointment.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Appointment' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422':
+          description: '`APPOINTMENT_IN_PAST`: the appointment has already started.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /api/v1/dealerships/{id}/availability:
+    get:
+      tags: [Availability]
+      summary: Open start times for a service on a dealership-local date
+      description: |
+        Returns ranges of valid **start** times (inclusive, minute precision). Any minute between
+        `earliestStart` and `latestStart` can be booked at the time of the call. Clients can show
+        them on any grid they like (D19).
+      parameters:
+        - { $ref: '#/components/parameters/Id' }
+        - { name: serviceTypeId, in: query, required: true, schema: { type: string, format: uuid } }
+        - { name: date, in: query, required: true, schema: { type: string, format: date }, description: Dealership-local date }
+      responses:
+        '200':
+          description: Open start ranges.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Availability' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422':
+          description: '`SERVICE_NOT_OFFERED`'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /api/v1/dealerships/{id}/appointments:
+    get:
+      tags: [Booking]
+      summary: Service advisor's day view
+      parameters:
+        - { $ref: '#/components/parameters/Id' }
+        - { name: date, in: query, required: true, schema: { type: string, format: date }, description: Dealership-local date }
+        - { name: status, in: query, required: false, schema: { type: string, enum: [CONFIRMED, CANCELLED] } }
+      responses:
+        '200':
+          description: The day's appointments, ordered by start.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  dealershipId: { type: string, format: uuid }
+                  date: { type: string, format: date }
+                  timezone: { type: string }
+                  appointments: { type: array, items: { $ref: '#/components/schemas/Appointment' } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/dealerships:
+    get:
+      tags: [Reference data]
+      summary: List dealerships
+      responses:
+        '200':
+          description: All dealerships.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id: { type: string, format: uuid }
+                    name: { type: string }
+                    address: { type: string }
+                    timezone: { type: string, example: Europe/London }
+
+  /api/v1/dealerships/{id}/service-types:
+    get:
+      tags: [Reference data]
+      summary: Services offered by a dealership
+      parameters: [ { $ref: '#/components/parameters/Id' } ]
+      responses:
+        '200':
+          description: Offered services.
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/ServiceType' } }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/customers/{id}/vehicles:
+    get:
+      tags: [Reference data]
+      summary: A customer's vehicles
+      parameters: [ { $ref: '#/components/parameters/Id' } ]
+      responses:
+        '200':
+          description: Vehicles.
+          content:
+            application/json:
+              schema: { type: array, items: { $ref: '#/components/schemas/Vehicle' } }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /healthz:
+    get:
+      tags: [Operations]
+      summary: Liveness
+      responses: { '200': { description: Process is alive } }
+  /readyz:
+    get:
+      tags: [Operations]
+      summary: Readiness (database reachable)
+      responses:
+        '200': { description: Ready }
+        '503': { description: Database unreachable }
+  /metrics:
+    get:
+      tags: [Operations]
+      summary: Prometheus metrics
+      responses: { '200': { description: Prometheus text format } }
+
+components:
+  parameters:
+    Id:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Unique per booking attempt (e.g. a UUID). Reuse it when retrying the same attempt.
+      schema: { type: string, maxLength: 255 }
+    RequestID:
+      name: X-Request-ID
+      in: header
+      required: false
+      description: Optional correlation ID; echoed back, or generated if absent.
+      schema: { type: string }
+
+  responses:
+    BadRequest:
+      description: '`INVALID_REQUEST` or `IDEMPOTENCY_KEY_REQUIRED`.'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotFound:
+      description: '`NOT_FOUND`: `details.resource` says what was missing.'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Unavailable:
+      description: '`UNAVAILABLE`: transient (heavy contention, timeout or database down). Safe to retry with the same Idempotency-Key.'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+
+  schemas:
+    BookingRequest:
+      type: object
+      additionalProperties: false
+      required: [customerId, vehicleId, dealershipId, serviceTypeId, start]
+      properties:
+        customerId: { type: string, format: uuid }
+        vehicleId: { type: string, format: uuid }
+        dealershipId: { type: string, format: uuid }
+        serviceTypeId: { type: string, format: uuid }
+        start:
+          type: string
+          format: date-time
+          description: Whole minute, with offset. A time without an offset is rejected.
+          example: '2030-01-07T10:00:00+07:00'
+
+    Appointment:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        status: { type: string, enum: [CONFIRMED, CANCELLED] }
+        dealershipId: { type: string, format: uuid }
+        customerId: { type: string, format: uuid }
+        vehicle: { $ref: '#/components/schemas/Vehicle' }
+        serviceType: { $ref: '#/components/schemas/ServiceType' }
+        technician: { $ref: '#/components/schemas/Ref' }
+        bay: { $ref: '#/components/schemas/Ref' }
+        window:
+          type: object
+          description: The appointment window seen by the customer. The rest buffer is internal.
+          properties:
+            start: { type: string, format: date-time }
+            end: { type: string, format: date-time }
+            startLocal: { type: string, format: date-time }
+            endLocal: { type: string, format: date-time }
+            timezone: { type: string }
+        cancellation:
+          nullable: true
+          type: object
+          properties:
+            cancelledBy: { type: string, enum: [CUSTOMER, DEALERSHIP] }
+            cancelledAt: { type: string, format: date-time }
+            reason: { type: string, nullable: true }
+        createdAt: { type: string, format: date-time }
+
+    Availability:
+      type: object
+      properties:
+        dealershipId: { type: string, format: uuid }
+        serviceTypeId: { type: string, format: uuid }
+        date: { type: string, format: date }
+        timezone: { type: string }
+        ranges:
+          type: array
+          items:
+            type: object
+            properties:
+              earliestStart: { type: string, format: date-time }
+              latestStart: { type: string, format: date-time }
+              earliestStartLocal: { type: string, format: date-time }
+              latestStartLocal: { type: string, format: date-time }
+
+    ServiceType:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        code: { type: string, example: OIL_CHANGE }
+        name: { type: string }
+        durationMinutes: { type: integer }
+        requiredSkill: { type: string, enum: [GENERAL, BRAKES, ALIGNMENT, EV_HV] }
+        requiredBayCapability: { type: string, nullable: true, enum: [ALIGNMENT_RIG, EV_SAFE] }
+
+    Vehicle:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        vin: { type: string }
+        make: { type: string }
+        model: { type: string }
+
+    Ref:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+
+    Error:
+      type: object
+      required: [error, message]
+      properties:
+        error: { type: string, description: Stable machine-readable code }
+        message: { type: string }
+        details: { type: object, additionalProperties: true }

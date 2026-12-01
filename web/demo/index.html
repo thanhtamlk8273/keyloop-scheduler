@@ -1,0 +1,213 @@
+<!doctype html>
+<!--
+  Demo client for the Service Scheduler API (D10).
+  A convenience for the demo video, outside the assessed scope: the backend is the deliverable.
+  Plain HTML + JS, no build step. Served by the Go server at /demo/.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Service Scheduler · Demo client</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --ink:#1d2330; --muted:#667085; --line:#e4e7ec; --accent:#2457d6; --ok:#12805c; --warn:#b54708; --bad:#b42318; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#111318; --card:#1a1d24; --ink:#e7e9ee; --muted:#98a2b3; --line:#2b2f38; --accent:#7aa2ff; --ok:#4cc38a; --warn:#f5a524; --bad:#ff6b6b; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.45 system-ui, -apple-system, Segoe UI, sans-serif; background:var(--bg); color:var(--ink); }
+  header { padding:20px 28px 8px; }
+  header h1 { margin:0; font-size:20px; }
+  header p { margin:4px 0 0; color:var(--muted); font-size:13px; }
+  main { display:grid; grid-template-columns: minmax(320px, 420px) 1fr; gap:20px; padding:16px 28px 40px; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  section { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:18px; }
+  h2 { font-size:15px; margin:0 0 12px; }
+  label { display:block; font-size:12px; color:var(--muted); margin:10px 0 4px; }
+  select, input { width:100%; padding:8px 10px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--ink); font:inherit; }
+  button { font:inherit; border:1px solid var(--line); background:var(--bg); color:var(--ink); border-radius:6px; padding:6px 10px; cursor:pointer; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; padding:8px 14px; margin-top:14px; }
+  button:disabled { opacity:.5; cursor:default; }
+  .slots { display:flex; flex-wrap:wrap; gap:6px; margin-top:10px; }
+  .slots button { font-variant-numeric: tabular-nums; }
+  .slots button:hover { border-color:var(--accent); }
+  .hint { color:var(--muted); font-size:12px; margin-top:8px; }
+  .result { margin-top:14px; padding:12px; border-radius:8px; border:1px solid var(--line); font-size:14px; }
+  .result.ok { border-color:var(--ok); }
+  .result.warn { border-color:var(--warn); }
+  .result.bad { border-color:var(--bad); }
+  .result .code { font-weight:600; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:7px 6px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:500; }
+  td.num { font-variant-numeric: tabular-nums; white-space:nowrap; }
+  .pill { display:inline-block; font-size:11px; padding:1px 7px; border-radius:99px; border:1px solid var(--line); }
+  .pill.CONFIRMED { color:var(--ok); border-color:var(--ok); }
+  .pill.CANCELLED { color:var(--muted); }
+  .row { display:flex; gap:10px; } .row > * { flex:1; }
+  a { color:var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Service Scheduler</h1>
+  <p>Demo client for the backend API · times are shown in the dealership's local time · <a href="/docs">API docs</a> · <a href="http://localhost:3000" target="_blank" rel="noopener">Dashboard</a></p>
+</header>
+<main>
+  <section>
+    <h2>Book a service</h2>
+    <label for="dealership">Dealership</label>
+    <select id="dealership"></select>
+    <label for="service">Service</label>
+    <select id="service"></select>
+    <div class="row">
+      <div><label for="customer">Customer</label>
+        <select id="customer">
+          <option value="cc000000-0000-0000-0000-000000000001">Olivia Grant</option>
+          <option value="cc000000-0000-0000-0000-000000000002">Pham Thu Ha</option>
+        </select></div>
+      <div><label for="vehicle">Vehicle</label><select id="vehicle"></select></div>
+    </div>
+    <label for="date">Date (dealership-local)</label>
+    <input id="date" type="date">
+    <button class="primary" id="check">Show open times</button>
+    <div id="slots" class="slots"></div>
+    <div id="slotsHint" class="hint"></div>
+    <div id="result"></div>
+  </section>
+
+  <section>
+    <h2>Advisor day view <span id="dayLabel" class="hint"></span></h2>
+    <table>
+      <thead><tr><th>Time</th><th>Service</th><th>Technician</th><th>Bay</th><th>Vehicle</th><th>Status</th><th></th></tr></thead>
+      <tbody id="day"><tr><td colspan="7" class="hint">Pick a dealership and date.</td></tr></tbody>
+    </table>
+  </section>
+</main>
+
+<script>
+const API = '/api/v1';
+const $ = (id) => document.getElementById(id);
+let dealerships = [];
+
+async function api(path, opts = {}) {
+  const res = await fetch(API + path, { headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) }, ...opts });
+  const body = await res.json().catch(() => ({}));
+  return { status: res.status, body };
+}
+
+// "2030-01-07T10:00:00+07:00" → "10:00". Local strings already carry the dealership's offset.
+const hhmm = (local) => local.slice(11, 16);
+const tz = () => (dealerships.find(d => d.id === $('dealership').value) || {}).timezone;
+
+function esc(s) { const d = document.createElement('div'); d.textContent = s ?? ''; return d.innerHTML; }
+
+async function loadDealerships() {
+  const { body } = await api('/dealerships');
+  dealerships = body;
+  $('dealership').innerHTML = body.map(d => `<option value="${d.id}">${esc(d.name)} · ${esc(d.timezone)}</option>`).join('');
+  await loadServices();
+}
+
+async function loadServices() {
+  const { body } = await api(`/dealerships/${$('dealership').value}/service-types`);
+  $('service').innerHTML = body.map(s => `<option value="${s.id}">${esc(s.name)} (${s.durationMinutes} min)</option>`).join('');
+  clearSlots();
+  loadDay();
+}
+
+async function loadVehicles() {
+  const { body } = await api(`/customers/${$('customer').value}/vehicles`);
+  $('vehicle').innerHTML = body.map(v => `<option value="${v.id}">${esc(v.make)} ${esc(v.model)}</option>`).join('');
+}
+
+function clearSlots() { $('slots').innerHTML = ''; $('slotsHint').textContent = ''; }
+
+// Availability returns start *ranges* (D19). The client chooses its own display grid:
+// every 15 minutes within each range, plus each range's exact earliest start.
+async function checkAvailability() {
+  clearSlots();
+  const { status, body } = await api(`/dealerships/${$('dealership').value}/availability?serviceTypeId=${$('service').value}&date=${$('date').value}`);
+  if (status !== 200) { showResult('bad', body.error, body.message); return; }
+  const starts = [];
+  for (const r of body.ranges) {
+    const from = new Date(r.earliestStart), to = new Date(r.latestStart);
+    const offset = r.earliestStartLocal.slice(19);
+    starts.push({ utc: r.earliestStart, local: r.earliestStartLocal });
+    let t = new Date(Math.ceil((from.getTime() + 1) / 900000) * 900000);
+    for (; t <= to; t = new Date(t.getTime() + 900000)) starts.push({ utc: t.toISOString(), local: toLocal(t, offset) });
+  }
+  if (!starts.length) { $('slotsHint').textContent = 'No open times on this date.'; return; }
+  $('slots').innerHTML = starts.map(s => `<button data-start="${s.utc}">${hhmm(s.local)}</button>`).join('');
+  $('slotsHint').textContent = `${body.ranges.length} open range(s) in ${body.timezone}. Times are hints, not holds: someone else may book first.`;
+}
+
+// Format an instant with a fixed "+HH:MM"/"Z" offset (fine for display within one day).
+function toLocal(t, offset) {
+  const sign = offset === 'Z' ? 0 : (offset[0] === '-' ? -1 : 1);
+  const mins = offset === 'Z' ? 0 : sign * (parseInt(offset.slice(1, 3)) * 60 + parseInt(offset.slice(4, 6)));
+  return new Date(t.getTime() + mins * 60000).toISOString().slice(0, 19) + offset;
+}
+
+async function book(startUTC) {
+  const payload = { customerId: $('customer').value, vehicleId: $('vehicle').value, dealershipId: $('dealership').value,
+                    serviceTypeId: $('service').value, start: startUTC.replace('.000Z', 'Z') };
+  const { status, body } = await api('/appointments', { method: 'POST', body: JSON.stringify(payload),
+                                                         headers: { 'Idempotency-Key': crypto.randomUUID() } });
+  if (status === 201 || status === 200) {
+    showResult('ok', 'Booked', `${hhmm(body.window.startLocal)}–${hhmm(body.window.endLocal)} · ${esc(body.serviceType.name)} · ${esc(body.technician.name)} in ${esc(body.bay.name)}`);
+  } else if (body.error === 'NO_AVAILABILITY') {
+    const s = (body.details?.suggestions || []);
+    showResult('warn', 'No availability', s.length ? 'Try one of these instead:' : 'No qualified technician and capable bay in the next 7 days.',
+      s.map(x => `<button data-start="${x.utc}">${x.local.slice(5, 10)} ${hhmm(x.local)}</button>`).join(' '));
+  } else {
+    showResult('bad', body.error, body.message);
+  }
+  checkAvailability();
+  loadDay();
+}
+
+function showResult(kind, code, msg, extra = '') {
+  $('result').innerHTML = `<div class="result ${kind}"><span class="code">${esc(code)}</span> · ${msg}<div class="slots">${extra}</div></div>`;
+}
+
+async function loadDay() {
+  const date = $('date').value;
+  $('dayLabel').textContent = `${date} · ${tz() || ''}`;
+  const { body } = await api(`/dealerships/${$('dealership').value}/appointments?date=${date}`);
+  const rows = (body.appointments || []).map(a => `<tr>
+      <td class="num">${hhmm(a.window.startLocal)}–${hhmm(a.window.endLocal)}</td>
+      <td>${esc(a.serviceType.name)}</td><td>${esc(a.technician.name)}</td><td>${esc(a.bay.name)}</td>
+      <td>${esc(a.vehicle.make)} ${esc(a.vehicle.model)}</td>
+      <td><span class="pill ${a.status}">${a.status === 'CANCELLED' ? 'cancelled by ' + a.cancellation.cancelledBy.toLowerCase() : 'confirmed'}</span></td>
+      <td>${a.status === 'CONFIRMED' ? `<button data-cancel="${a.id}">Cancel</button>` : ''}</td></tr>`);
+  $('day').innerHTML = rows.join('') || '<tr><td colspan="7" class="hint">No appointments.</td></tr>';
+}
+
+async function cancel(id) {
+  const { status, body } = await api(`/appointments/${id}/cancel`, { method: 'POST', body: JSON.stringify({ cancelledBy: 'DEALERSHIP', reason: 'cancelled from advisor view' }) });
+  if (status !== 200) showResult('bad', body.error, body.message);
+  loadDay();
+  if ($('slots').children.length) checkAvailability();
+}
+
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  if (b.dataset.start) book(b.dataset.start);
+  if (b.dataset.cancel) cancel(b.dataset.cancel);
+});
+$('check').onclick = checkAvailability;
+$('dealership').onchange = loadServices;
+$('service').onchange = clearSlots;
+$('customer').onchange = loadVehicles;
+$('date').onchange = () => { clearSlots(); loadDay(); };
+
+// Default date: two days ahead, skipping weekends (inside the lead time and the seeded data).
+(function initDate() {
+  const d = new Date(); d.setDate(d.getDate() + 2);
+  while (d.getDay() === 0 || d.getDay() === 6) d.setDate(d.getDate() + 1);
+  $('date').value = d.toISOString().slice(0, 10);
+})();
+loadDealerships(); loadVehicles();
+</script>
+</body>
+</html>
