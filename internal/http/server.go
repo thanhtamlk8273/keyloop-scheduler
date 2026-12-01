@@ -90,21 +90,18 @@ func (s *Server) Handler() http.Handler {
 	// Outermost first: recover → request ID → tracing → access log + metrics → handler.
 	var h http.Handler = mux
 	h = s.accessLog(h)
-	h = otelhttp.NewHandler(h, "http.server", otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string {
-		return r.Method + " " + r.URL.Path
-	}))
+	// otelhttp's default naming renames the span to the matched route pattern after routing.
+	// Don't override it with a formatter built on r.URL.Path: IDs in span names break grouping.
+	h = otelhttp.NewHandler(h, "http.server")
 	h = s.requestID(h)
 	h = s.recoverer(h)
 	return h
 }
 
-// handle registers a handler and records the route pattern for metrics and logs (the
-// pattern, not the raw path, keeps metric labels bounded).
+// handle registers a handler with the per-request timeout. Logs and metrics read the matched
+// route pattern from r.Pattern in accessLog (the pattern, not the raw path, keeps labels bounded).
 func (s *Server) handle(mux *http.ServeMux, pattern string, h http.HandlerFunc) {
 	mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-		if rec, ok := w.(*statusRecorder); ok {
-			rec.route = pattern
-		}
 		ctx, cancel := context.WithTimeout(r.Context(), s.requestTimeout)
 		defer cancel()
 		h(w, r.WithContext(ctx))

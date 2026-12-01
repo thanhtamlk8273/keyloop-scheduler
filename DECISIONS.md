@@ -299,7 +299,7 @@ code that is easy to review, first-class time zone support (`time.LoadLocation` 
 
 | Concern | Choice | Why |
 |---|---|---|
-| HTTP | stdlib `net/http` (Go 1.22+ pattern routing) | Few endpoints, no framework needed |
+| HTTP | stdlib `net/http` (Go 1.22+ pattern routing) | Few endpoints, no framework needed. Cost: middleware is hand-wired, and the seams between our middleware are ours to get right (see Code review changes 1) |
 | DB driver | pgx v5 | Range types (`tstzrange`); distinguishes exclusion (`23P01`) from unique (`23505`) violations |
 | SQL | Hand-written, no ORM | The SQL is the core logic (constraints, availability query) and must stay visible |
 | Migrations | goose | Plain `.sql` files, easy to review |
@@ -913,6 +913,29 @@ no-availability rate will come from runtime demo traffic (Prometheus).
 5. **Demo background traffic reused one vehicle**, so it mostly produced `VEHICLE_ALREADY_BOOKED` instead of
    exercising capacity. It now rotates through 16 seeded vehicles.
 
+## Code review changes (2026-12-02, user reviewing)
+1. **Trace spans were named after the raw path, including IDs** (user challenged the no-framework choice;
+   the AI found the bug while defending it). A custom otelhttp span-name formatter used `r.URL.Path`, so
+   every `/appointments/{id}` call got its own span name. That defeats grouping in a tracing backend.
+   - **The AI's first fix was wrong.** It renamed the span inside each handler. The new test failed: otelhttp
+     v0.72 already renames spans to the route pattern after routing, so our rename was overwritten.
+     It was our custom formatter that broke a correct default.
+   - **Real fix: delete the formatter.** We also dropped a fragile type assertion that carried the route to
+     logs and metrics; `accessLog` now reads `r.Pattern`, which `ServeMux` sets when it routes.
+   - New test `TestHTTP_SpanAndRouteUsePattern`.
+   - **Lesson on the stdlib choice:** the bug was in hand-written glue, not in `net/http`. The user's
+     point stands, that maintained middleware carries verification we don't have.
+2. **The booking request was parsed twice** (user, reading `toDomain`: "why don't you use json mapping?").
+   `bookRequestJSON` declared the IDs and `start` as `string`, then `toDomain` re-parsed them by hand with
+   `uuid.Parse` / `time.Parse`. It looped over a Go map, so with two bad IDs the error named a random one.
+   - **Fix (user's pattern): decode into typed fields, then validate.** The fields are now `uuid.UUID` and
+     `time.Time`, so `encoding/json` does the parsing (RFC 3339 requires an offset, as before). `toDomain`
+     keeps only the checks a decoder can't do (required fields; missing ones decode to zero values).
+   - Cost: format errors use the library's wording (e.g. "invalid UUID length: 3") instead of naming the field.
+   - New test case "missing field"; the existing bad-UUID and no-offset cases still pass.
+   - Supersedes part of the D9 note "rejected a validation library": the hand-written parsing was the
+     wrong place to save a dependency.
+
 ### Still to do (deliverables)
 README (build/run/test + AI Collaboration Narrative), System Design Document (diagram + assembled from
-this log), video. Nothing is committed to git yet.
+this log), video. Baseline committed as 1e4354c.

@@ -1,6 +1,9 @@
 package booking
 
-import "fmt"
+import (
+	"fmt"
+	"time"
+)
 
 // Error codes returned to clients (D14). The HTTP layer maps each code to a status.
 const (
@@ -20,10 +23,12 @@ const (
 )
 
 // Error is a domain error with a stable code, a human message and optional details.
+// Location is set when Details hold times, so they can be shown in dealership-local time (D5).
 type Error struct {
-	Code    string
-	Message string
-	Details map[string]any
+	Code     string
+	Message  string
+	Details  map[string]any
+	Location *time.Location
 }
 
 func (e *Error) Error() string { return e.Code + ": " + e.Message }

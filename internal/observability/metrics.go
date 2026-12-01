@@ -108,7 +108,9 @@ func (m *Metrics) Cancellation(dealership, by string) {
 	m.cancellations.WithLabelValues(dealership, by).Inc()
 }
 
-// RegisterPool exports connection-pool saturation gauges.
+// RegisterPool publishes the app's own Postgres connection-pool statistics (in use, idle, max,
+// waits for a free connection) on /metrics. It reads pool.Stat() in memory and never queries the
+// database. Used to tell "pool starved" apart from "database slow".
 func (m *Metrics) RegisterPool(pool *pgxpool.Pool) {
 	gauge := func(name, help string, f func(*pgxpool.Stat) float64) prometheus.Collector {
 		return prometheus.NewGaugeFunc(prometheus.GaugeOpts{Name: name, Help: help}, func() float64 { return f(pool.Stat()) })

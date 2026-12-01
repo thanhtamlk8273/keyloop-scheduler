@@ -113,11 +113,11 @@ func (s *Service) Book(ctx context.Context, req BookRequest) (BookResult, error)
 	now := s.now()
 	if earliest := now.Add(d.Lead); req.Start.Before(earliest) {
 		return BookResult{}, &Error{Code: CodeLeadTimeViolation, Message: "start is sooner than the dealership's minimum lead time",
-			Details: map[string]any{"earliestStart": schedule.CeilMinute(earliest), "timezone": d.Timezone}}
+			Details: map[string]any{"earliestStart": schedule.CeilMinute(earliest)}, Location: d.Location}
 	}
 	if latest := now.Add(s.cfg.BookingHorizon); req.Start.After(latest) {
 		return BookResult{}, &Error{Code: CodeBeyondHorizon, Message: "start is beyond the booking horizon",
-			Details: map[string]any{"latestStart": latest.Truncate(time.Minute), "timezone": d.Timezone}}
+			Details: map[string]any{"latestStart": latest.Truncate(time.Minute)}, Location: d.Location}
 	}
 
 	_, loadSpan := s.tracer.Start(ctx, "booking.load_state")
@@ -268,12 +268,10 @@ func (s *Service) noAvailability(ctx context.Context, d Dealership, svc ServiceT
 		return err
 	}
 	return &Error{
-		Code:    CodeNoAvailability,
-		Message: "no qualified technician and capable bay are free for that time",
-		Details: map[string]any{
-			"suggestions": schedule.Suggest(starts, requested, s.cfg.SuggestionCount),
-			"timezone":    d.Timezone,
-		},
+		Code:     CodeNoAvailability,
+		Message:  "no qualified technician and capable bay are free for that time",
+		Details:  map[string]any{"suggestions": schedule.Suggest(starts, requested, s.cfg.SuggestionCount)},
+		Location: d.Location,
 	}
 }
 

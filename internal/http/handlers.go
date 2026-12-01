@@ -14,11 +14,11 @@ import (
 )
 
 type bookRequestJSON struct {
-	CustomerID    string `json:"customerId"`
-	VehicleID     string `json:"vehicleId"`
-	DealershipID  string `json:"dealershipId"`
-	ServiceTypeID string `json:"serviceTypeId"`
-	Start         string `json:"start"`
+	CustomerID    uuid.UUID `json:"customerId"` // decoding rejects non-UUIDs
+	VehicleID     uuid.UUID `json:"vehicleId"`
+	DealershipID  uuid.UUID `json:"dealershipId"`
+	ServiceTypeID uuid.UUID `json:"serviceTypeId"`
+	Start         time.Time `json:"start"` // decoding requires RFC 3339 with an offset
 }
 
 // createAppointment: POST /api/v1/appointments (D13, D14).
@@ -46,13 +46,7 @@ func (s *Server) createAppointment(w http.ResponseWriter, r *http.Request) {
 
 	res, err := s.svc.Book(r.Context(), req)
 	if err != nil {
-		var loc *time.Location
-		if e := (*booking.Error)(nil); errors.As(err, &e) {
-			if tz, ok := e.Details["timezone"].(string); ok {
-				loc, _ = time.LoadLocation(tz)
-			}
-		}
-		code := writeDomainError(w, err, loc)
+		code := writeDomainError(w, err)
 		result := "rejected"
 		if code == booking.CodeUnavailable || code == "INTERNAL" {
 			result = "failed"
@@ -89,18 +83,15 @@ func dealershipLabel(id string, err error) string {
 	return id
 }
 
+// toDomain only checks presence: encoding/json already parsed the UUIDs and the timestamp,
+// and a missing field decodes to its zero value.
 func (b bookRequestJSON) toDomain(key string) (booking.BookRequest, error) {
-	for name, v := range map[string]string{"customerId": b.CustomerID, "vehicleId": b.VehicleID, "dealershipId": b.DealershipID, "serviceTypeId": b.ServiceTypeID} {
-		if _, err := uuid.Parse(v); err != nil {
-			return booking.BookRequest{}, errors.New(name + " must be a UUID")
-		}
+	if b.CustomerID == uuid.Nil || b.VehicleID == uuid.Nil || b.DealershipID == uuid.Nil ||
+		b.ServiceTypeID == uuid.Nil || b.Start.IsZero() {
+		return booking.BookRequest{}, errors.New("customerId, vehicleId, dealershipId, serviceTypeId and start are required")
 	}
-	start, err := time.Parse(time.RFC3339, b.Start)
-	if err != nil {
-		return booking.BookRequest{}, errors.New(`start must be ISO 8601 with a UTC offset, e.g. "2030-01-07T10:00:00+07:00" (a time without an offset is ambiguous)`)
-	}
-	return booking.BookRequest{IdempotencyKey: key, CustomerID: b.CustomerID, VehicleID: b.VehicleID,
-		DealershipID: b.DealershipID, ServiceTypeID: b.ServiceTypeID, Start: start}, nil
+	return booking.BookRequest{IdempotencyKey: key, CustomerID: b.CustomerID.String(), VehicleID: b.VehicleID.String(),
+		DealershipID: b.DealershipID.String(), ServiceTypeID: b.ServiceTypeID.String(), Start: b.Start}, nil
 }
 
 // getAppointment: GET /api/v1/appointments/{id}.
@@ -111,7 +102,7 @@ func (s *Server) getAppointment(w http.ResponseWriter, r *http.Request) {
 	}
 	a, err := s.svc.GetAppointment(r.Context(), id)
 	if err != nil {
-		writeDomainError(w, err, nil)
+		writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, toAppointment(a))
@@ -139,7 +130,7 @@ func (s *Server) cancelAppointment(w http.ResponseWriter, r *http.Request) {
 	}
 	a, err := s.svc.Cancel(r.Context(), id, body.CancelledBy, body.Reason)
 	if err != nil {
-		writeDomainError(w, err, nil)
+		writeDomainError(w, err)
 		return
 	}
 	s.log.InfoContext(r.Context(), "appointment cancelled", "appointment_id", a.ID, "dealership_id", a.DealershipID, "cancelled_by", body.CancelledBy)
@@ -163,7 +154,7 @@ func (s *Server) availability(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.svc.Availability(r.Context(), id, svcID, date)
 	if err != nil {
-		writeDomainError(w, err, nil)
+		writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -195,7 +186,7 @@ func (s *Server) dayAppointments(w http.ResponseWriter, r *http.Request) {
 	}
 	d, list, err := s.svc.DayAppointments(r.Context(), id, date, status)
 	if err != nil {
-		writeDomainError(w, err, nil)
+		writeDomainError(w, err)
 		return
 	}
 	out := make([]appointmentJSON, 0, len(list))
@@ -209,7 +200,7 @@ func (s *Server) dayAppointments(w http.ResponseWriter, r *http.Request) {
 func (s *Server) listDealerships(w http.ResponseWriter, r *http.Request) {
 	list, err := s.svc.ListDealerships(r.Context())
 	if err != nil {
-		writeDomainError(w, err, nil)
+		writeDomainError(w, err)
 		return
 	}
 	type dealershipJSON struct {
@@ -233,7 +224,7 @@ func (s *Server) listServiceTypes(w http.ResponseWriter, r *http.Request) {
 	}
 	list, err := s.svc.ListServiceTypes(r.Context(), id)
 	if err != nil {
-		writeDomainError(w, err, nil)
+		writeDomainError(w, err)
 		return
 	}
 	out := make([]serviceTypeJSON, 0, len(list))
@@ -251,7 +242,7 @@ func (s *Server) listVehicles(w http.ResponseWriter, r *http.Request) {
 	}
 	list, err := s.svc.ListVehicles(r.Context(), id)
 	if err != nil {
-		writeDomainError(w, err, nil)
+		writeDomainError(w, err)
 		return
 	}
 	out := make([]vehicleJSON, 0, len(list))

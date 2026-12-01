@@ -10,11 +10,10 @@ import (
 	"keyloop-scheduler/internal/observability"
 )
 
-// statusRecorder captures the status code and the matched route pattern.
+// statusRecorder captures the status code.
 type statusRecorder struct {
 	http.ResponseWriter
 	status int
-	route  string
 }
 
 func (r *statusRecorder) WriteHeader(code int) {
@@ -55,7 +54,8 @@ func (s *Server) accessLog(next http.Handler) http.Handler {
 		if rec.status == 0 {
 			rec.status = http.StatusOK
 		}
-		route := rec.route
+		// ServeMux sets r.Pattern on this same request when it routes; empty means no route matched.
+		route := r.Pattern
 		if route == "" {
 			route = "unmatched"
 		}

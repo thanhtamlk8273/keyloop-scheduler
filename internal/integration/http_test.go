@@ -11,6 +11,9 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"keyloop-scheduler/api"
 	"keyloop-scheduler/internal/booking"
@@ -144,6 +147,7 @@ func TestHTTP_ValidationErrors(t *testing.T) {
 	}{
 		{"time without offset", post(f.bookingBody(0, svcOil, "2030-01-07T10:00:00")), 400, "INVALID_REQUEST"},
 		{"bad uuid", post(map[string]string{"customerId": "nope", "vehicleId": f.vehicles[0], "dealershipId": f.dealer, "serviceTypeId": svcOil, "start": "2030-01-07T10:00:00Z"}), 400, "INVALID_REQUEST"},
+		{"missing field", post(map[string]string{"customerId": f.customer, "vehicleId": f.vehicles[0], "dealershipId": f.dealer, "serviceTypeId": svcOil}), 400, "INVALID_REQUEST"},
 		{"unknown field", post(`{"customerId":"` + f.customer + `","extra":1}`), 400, "INVALID_REQUEST"},
 		{"malformed json", post(`{`), 400, "INVALID_REQUEST"},
 		{"unknown dealership", post(map[string]string{"customerId": f.customer, "vehicleId": f.vehicles[0], "dealershipId": uuid.NewString(), "serviceTypeId": svcOil, "start": "2030-01-07T10:00:00Z"}), 404, "NOT_FOUND"},
@@ -213,6 +217,34 @@ func TestHTTP_OpsEndpointsAndMetrics(t *testing.T) {
 	} {
 		if !strings.Contains(m, want) {
 			t.Errorf("metrics missing %q", want)
+		}
+	}
+}
+
+// Span names, metric labels and log routes use the route pattern, never the raw path: an ID
+// in a span name breaks grouping in the tracing backend. Found in code review.
+func TestHTTP_SpanAndRouteUsePattern(t *testing.T) {
+	rec := tracetest.NewSpanRecorder()
+	prev := otel.GetTracerProvider()
+	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec)))
+	t.Cleanup(func() { otel.SetTracerProvider(prev) })
+
+	ts := newHTTPServer(t)
+	call(t, "GET", ts.URL+"/api/v1/appointments/"+uuid.NewString(), nil, nil)
+	call(t, "GET", ts.URL+"/no/such/route", nil, nil)
+
+	var names []string
+	for _, s := range rec.Ended() {
+		names = append(names, s.Name())
+	}
+	want := []string{"GET /api/v1/appointments/{id}", "GET"}
+	if strings.Join(names, "|") != strings.Join(want, "|") {
+		t.Fatalf("span names = %q, want %q", names, want)
+	}
+	m := string(call(t, "GET", ts.URL+"/metrics", nil, nil).raw)
+	for _, w := range []string{`route="GET /api/v1/appointments/{id}",status="404"`, `route="unmatched",status="404"`} {
+		if !strings.Contains(m, w) {
+			t.Errorf("metrics missing %s", w)
 		}
 	}
 }

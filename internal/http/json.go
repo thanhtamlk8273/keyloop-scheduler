@@ -47,11 +47,11 @@ func writeError(w http.ResponseWriter, status int, code, msg string, details map
 // writeDomainError renders any error from the service: domain errors with their code, a
 // timeout or DB outage as 503, anything else as 500 without leaking internals.
 // It returns the code it used, for metrics and logs.
-func writeDomainError(w http.ResponseWriter, err error, loc *time.Location) string {
+func writeDomainError(w http.ResponseWriter, err error) string {
 	var e *booking.Error
 	switch {
 	case errors.As(err, &e):
-		writeError(w, statusFor[e.Code], e.Code, e.Message, renderDetails(e.Details, loc))
+		writeError(w, statusFor[e.Code], e.Code, e.Message, renderDetails(e.Details, e.Location))
 		return e.Code
 	case errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled):
 		writeError(w, http.StatusServiceUnavailable, booking.CodeUnavailable, "the request timed out; please retry", nil)
@@ -68,6 +68,9 @@ func renderDetails(d map[string]any, loc *time.Location) map[string]any {
 		return nil
 	}
 	out := map[string]any{}
+	if loc != nil {
+		out["timezone"] = loc.String() // same response field as before
+	}
 	for k, v := range d {
 		switch x := v.(type) {
 		case time.Time:
